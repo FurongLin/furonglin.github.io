@@ -11,11 +11,13 @@ const reply = (body, status = 200) => ({ ok: status >= 200 && status < 300, stat
 const unsigned = () => reply({ error: { code: 'AUTH_REQUIRED' } }, 401);
 const flush = async () => { for (let turn = 0; turn < 4; turn++) await new Promise(setImmediate); };
 
-function harness(session) {
+function harness(session, translate) {
     const calls = [];
     const timers = new Map();
     const windowEvents = new Map();
     const documentEvents = new Map();
+    const broadcasts = [];
+    let receiveMessage;
     const elements = new Map();
     const clock = { now: instant };
     const google = { loads: 0, buttons: 0, callback: null };
@@ -25,7 +27,8 @@ function harness(session) {
         const events = new Map();
         return {
             hidden: false, disabled: false, value: '', checked: false, textContent: '', dataset: {}, files: [],
-            classList: { toggle() {} },
+            classList: { toggle() {} }, style: { setProperty() {} }, focus() {}, scrollTo() {},
+            setAttribute(name, value) { this[name] = value; },
             addEventListener(type, handler) { events.set(type, handler); },
             emit(type, event = {}) { return events.get(type)?.({ target: this, preventDefault() {}, ...event }); },
             removeAttribute(name) { delete this[name]; },
@@ -46,6 +49,10 @@ function harness(session) {
     byId('target-language').value = 'zh-CN';
 
     const window = {
+        BroadcastChannel: class {
+            postMessage(data) { broadcasts.push(data); }
+            addEventListener(type, handler) { if (type === 'message') receiveMessage = handler; }
+        },
         PDF_TRANSLATOR_CONFIG: { apiBaseUrl: 'https://owner-api.example.test' },
         addEventListener(type, handler) { windowEvents.set(type, handler); }
     };
@@ -94,12 +101,54 @@ function harness(session) {
             calls.push(call);
             if (call.path === '/api/config') return reply(config);
             if (call.path === '/api/session') return session(call);
-            if (call.path === '/api/translate') return reply({ pageCount: 1, endPage: 1, text: 'Translation', complete: true, finishReason: 'STOP' });
+            if (call.path === '/api/translate') return translate ? translate(call) :
+                reply({ pageCount: 1, endPage: 1, text: 'Translation', complete: true, finishReason: 'STOP' });
             throw new Error(`Unexpected request ${call.path}`);
         }
     });
-    return { calls, timers, clock, google, byId, windowEvents, documentEvents, document };
+    return { calls, timers, clock, google, byId, windowEvents, documentEvents, document, broadcasts, receiveMessage };
 }
+
+test('structured translations retain absolute pages, mode and zoom, then clear on sign-out in another tab', async () => {
+    const app = harness(() => reply(owner), call => {
+        const { startPage, endPage, layout } = JSON.parse(call.options.body);
+        assert.equal(layout, true);
+        assert.equal(startPage, endPage);
+        return reply({
+            startPage, endPage, pageCount: 8, text: 'Page ' + startPage, complete: true, finishReason: 'STOP',
+            pages: [{ page: startPage, blocks: [{ kind: 'title', text: 'Chapter', anchor: 'Chapter', box: [30, 30, 70, 530] }] }]
+        });
+    });
+    await flush();
+    const file = new Blob(['%PDF-1.7\nfixture'], { type: 'application/pdf' });
+    file.name = 'fixture.pdf';
+    await app.byId('pdf-file').emit('change', { target: { files: [file] } });
+    app.byId('page-start').value = '3';
+    app.byId('page-end').value = '4';
+    app.byId('privacy-consent').checked = true;
+    await app.byId('translate-form').emit('submit');
+    assert.equal(app.byId('reader-page').value, 3);
+    assert.equal(app.byId('previous-page').disabled, true);
+    assert.equal(app.byId('next-page').disabled, false);
+    assert.equal(app.byId('download-bilingual').disabled, false);
+    app.byId('mode-translated').emit('click');
+    assert.equal(app.byId('source-page').hidden, true);
+    app.byId('zoom-in').emit('click');
+    assert.equal(app.byId('zoom-value').textContent, '125%');
+    app.byId('mode-text').emit('click');
+    assert.equal(app.byId('page-controls').hidden, false);
+    await app.byId('next-page').emit('click');
+    assert.equal(app.byId('reader-page').value, 4);
+    assert.equal(app.byId('next-page').disabled, true);
+    app.byId('mode-bilingual').emit('click');
+    assert.equal(app.byId('source-page').hidden, false);
+    assert.equal(app.byId('zoom-value').textContent, '125%');
+    app.receiveMessage({ data: 'signout' });
+    assert.equal(app.byId('private-workspace').hidden, true);
+    assert.equal(app.byId('result-title').textContent, '');
+    assert.equal(app.byId('translation-output').children.length, 0);
+    assert.equal(app.broadcasts.length, 0);
+});
 
 test('restores the remembered owner before loading Google and caps a 30-day timer safely', async () => {
     const app = harness(() => reply(owner));
@@ -138,6 +187,10 @@ test('an anonymous restore is a normal sign-in state and Google bearer is used o
     await app.byId('translate-form').emit('submit');
     const translated = app.calls.find(call => call.path === '/api/translate');
     assert.ok(translated);
+    assert.equal(JSON.parse(translated.options.body).layout, true);
+    assert.equal(app.byId('mode-text')['aria-pressed'], 'true');
+    assert.equal(app.byId('download-bilingual').disabled, true);
+    assert.equal(app.byId('result-section').hidden, false);
     assert.equal(translated.options.credentials, 'include');
     assert.equal(translated.options.headers.Authorization, undefined);
 });
@@ -161,18 +214,25 @@ test('sign-out clears local documents first and offers a retry when cookie remov
         return reply({ signedOut: true });
     });
     await flush();
-    app.byId('pdf-preview').src = 'blob:old-preview';
+    app.byId('open-original').href = 'blob:old-preview';
+    app.byId('source-scroll').replaceChildren('source');
+    app.byId('translated-scroll').replaceChildren('translation');
     app.byId('sign-out').emit('click');
     assert.equal(app.byId('private-workspace').hidden, true);
-    assert.equal(app.byId('pdf-preview').src, undefined);
+    assert.equal(app.byId('open-original').href, undefined);
+    assert.equal(app.byId('source-scroll').children.length, 0);
+    assert.equal(app.byId('translated-scroll').children.length, 0);
+    assert.equal(app.byId('result-section').hidden, true);
     await flush();
     assert.equal(app.byId('account-info').hidden, false);
     assert.equal(app.byId('sign-out').disabled, false);
+    assert.equal(app.broadcasts.length, 0);
     assert.equal(app.google.loads, 0);
     assert.match(app.byId('auth-note').textContent, /select Sign out again/);
     app.byId('sign-out').emit('click');
     await flush();
     assert.equal(attempts, 2);
+    assert.deepEqual(app.broadcasts, ['signout']);
     assert.equal(app.byId('account-info').hidden, true);
     assert.equal(app.google.loads, 1);
     assert.ok(app.calls.every(call => !call.options.headers.Authorization));
@@ -182,10 +242,15 @@ test('returning from bfcache revalidates the cookie without signing out or resto
     let valid = true;
     const app = harness(() => valid ? reply(owner) : unsigned());
     await flush();
-    app.byId('pdf-preview').src = 'blob:old-preview';
+    app.byId('open-original').href = 'blob:old-preview';
+    app.byId('source-scroll').replaceChildren('source');
+    app.byId('translated-scroll').replaceChildren('translation');
     app.windowEvents.get('pagehide')();
     assert.equal(app.byId('private-workspace').hidden, true);
-    assert.equal(app.byId('pdf-preview').src, undefined);
+    assert.equal(app.byId('open-original').href, undefined);
+    assert.equal(app.byId('source-scroll').children.length, 0);
+    assert.equal(app.byId('translated-scroll').children.length, 0);
+    assert.equal(app.byId('result-section').hidden, true);
     valid = false;
     app.windowEvents.get('pageshow')({ persisted: true });
     await flush();

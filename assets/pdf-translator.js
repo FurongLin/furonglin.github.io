@@ -35,12 +35,33 @@
         return `${stem}.${language}${complete ? '' : '.partial'}.md`;
     }
 
+    function pdfName(name, language, complete, bilingual) {
+        return downloadName(name, language, complete).slice(0, -3) + (bilingual ? '.bilingual.pdf' : '.translated.pdf');
+    }
+
+    function checkBatch(result, start, end, pageCount) {
+        if (!Number.isInteger(result.pageCount) || result.pageCount > 100 || (pageCount && result.pageCount !== pageCount) ||
+            (result.startPage !== undefined && result.startPage !== start) || !Number.isInteger(result.endPage) ||
+            result.endPage < start || result.endPage > Math.min(end, result.pageCount) ||
+            typeof result.text !== 'string' || !result.text.trim()) throw new Error('SERVER_ERROR');
+
+        // A server still running the Markdown-only API can only serve the text view.
+        if (result.pages !== undefined && (!Array.isArray(result.pages) || result.pages.length !== result.endPage - start + 1 ||
+            result.pages.some((page, index) => page?.page !== start + index || !Array.isArray(page.blocks)))) {
+            throw new Error('partial');
+        }
+        return {
+            startPage: start, endPage: result.endPage, text: result.text,
+            complete: result.complete === true && result.finishReason === 'STOP' && result.endPage === Math.min(end, result.pageCount)
+        };
+    }
+
     function combineChunks(chunks, target) {
         return chunks.map(chunk => `${target === 'zh-CN' ? '## 第 ' : '## Pages '}${chunk.startPage}–${chunk.endPage}${target === 'zh-CN' ? ' 页' : ''}\n\n${chunk.text}`).join('\n\n---\n\n');
     }
 
     if (typeof module !== 'undefined' && module.exports) {
-        module.exports = { normaliseApiBase, validateSelection, isPdfHeader, makePreviewBlob, downloadName, combineChunks };
+        module.exports = { normaliseApiBase, validateSelection, isPdfHeader, makePreviewBlob, downloadName, pdfName, checkBatch, combineChunks };
     }
     if (typeof document === 'undefined') return;
 
@@ -76,11 +97,19 @@
         UPLOAD_NOT_READY: ['Gemini could not confirm the upload. Try again.', 'Gemini 未能确认上传，请重试。'],
         INVALID_UPLOAD: ['The upload expired or could not be verified. Start the translation again.', '上传已过期或无法验证，请重新开始翻译。'],
         translating: ['Translating pages {start}–{end}…', '正在翻译第 {start}–{end} 页…'],
-        progress: ['Completed pages {start}–{end} of the selected {total} pages', '已完成第 {start}–{end} 页，选定范围共 {total} 页'],
+        progress: ['Completed {done} of {total} selected pages', '已完成 {done} 页，选定范围共 {total} 页'],
         complete: ['Translation complete. Review the text against the original before using it.', '翻译完成。使用前请对照原文检查。'],
-        partial: ['The response is incomplete. The available text is kept below. Retry with fewer pages per step.', '返回内容不完整，已有译文保留在下方。请减少每次页数后重试。'],
-        cancelled: ['Translation stopped. Finished sections are kept below.', '翻译已停止，已完成的部分保留在下方。'],
-        resultSummary: ['{name} · pages {start}–{end} · {state}', '{name} · 第 {start}–{end} 页 · {state}'],
+        partial: ['Translation incomplete. Any finished pages are available. Try fewer pages per step.', '翻译不完整，已保留可用的译文。请减少每次页数后重试。'],
+        cancelled: ['Translation stopped. Finished pages are available.', '翻译已停止，已保留完成的页面。'],
+        resultSummary: ['Pages {start}–{end} · {state}', '第 {start}–{end} 页 · {state}'],
+        inProgress: ['Translating…', '翻译中…'],
+        loadingPage: ['Rendering page {page}…', '正在排版第 {page} 页…'],
+        textOnly: ['This translation has no page layout. You can still read and save the text.', '本次翻译未返回页面版式，仍可阅读和保存文本。'],
+        pageFailed: ['This page could not be displayed. Read the translation in Text view or try another page.', '此页无法显示，请切换到文本视图阅读译文，或尝试其他页面。'],
+        densePage: ['Some text has been reduced to fit. Use Text view to check the wording.', '部分译文因空间有限进行了压缩，可在文本视图核对。'],
+        noText: ['No translatable text was detected. The PDF retains the original page.', '此页未识别到可翻译的文字，PDF 中已保留原页。'],
+        exporting: ['Preparing PDF · {current} of {total}', '正在生成 PDF · {current} / {total}'],
+        exportFailed: ['Could not create the PDF. Try a smaller page range or download Markdown from Text view.', '未能生成 PDF。请缩小页码范围，或在文本视图下载 Markdown。'],
         completeLabel: ['Complete', '完整译文'],
         partialLabel: ['Partial translation', '部分译文'],
         copied: ['Translation copied.', '译文已复制。'],
@@ -92,14 +121,26 @@
         GEMINI_BLOCKED: ['Gemini could not process this document.', 'Gemini 无法处理这份文档。'],
         GEMINI_ERROR: ['Gemini could not finish this translation. Try again later.', 'Gemini 未能完成翻译，请稍后再试。'],
         REQUEST_TOO_LARGE: ['The upload is too large. Choose a smaller PDF.', '上传内容过大，请选择较小的 PDF。'],
-        SERVER_ERROR: ['The request could not be completed. Your finished sections are kept below.', '请求未能完成，已完成的部分会保留在下方。']
+        SERVER_ERROR: ['The request could not be completed. Any finished pages are available.', '请求未能完成，已保留完成的页面。']
     };
 
     function initialise() {
         const byId = id => document.getElementById(id);
         if (!byId('translate-form')) return;
-        const ui = Object.fromEntries(['private-workspace', 'google-signin', 'auth-note', 'account-info', 'account-name', 'sign-out', 'service-status', 'translate-form', 'translator-fields', 'drop-zone', 'pdf-file', 'selected-file', 'target-language', 'page-mode', 'range-controls', 'page-start', 'page-end', 'batch-size', 'privacy-consent', 'submit-translation', 'cancel-translation', 'translation-progress', 'progress-bar', 'progress-label', 'status-message', 'result-section', 'result-summary', 'translation-output', 'copy-result', 'download-result', 'print-result', 'source-preview', 'pdf-preview', 'open-original'].map(id => [id, byId(id)]));
+        const ui = Object.fromEntries([
+            'private-workspace', 'google-signin', 'auth-note', 'account-info', 'account-name', 'sign-out', 'service-status',
+            'translate-form', 'translator-fields', 'drop-zone', 'pdf-file', 'selected-file', 'target-language', 'page-mode',
+            'range-controls', 'page-start', 'page-end', 'batch-size', 'privacy-consent', 'submit-translation', 'cancel-translation',
+            'translation-progress', 'progress-bar', 'progress-label', 'status-message', 'result-section', 'result-summary',
+            'translation-output', 'copy-result', 'download-result', 'print-result', 'open-original',
+            'result-title', 'resume-reading', 'reader-back', 'reader-status', 'reader-stop', 'mode-bilingual', 'mode-translated', 'mode-text',
+            'reader-page', 'page-controls', 'previous-page', 'next-page', 'page-total', 'zoom-controls', 'zoom-out', 'zoom-value', 'zoom-in', 'zoom-fit',
+            'page-pair', 'source-page', 'source-scroll', 'translated-scroll', 'page-status', 'text-view', 'text-actions', 'download-bilingual',
+            'download-translated', 'export-progress', 'export-message', 'cancel-export'
+        ].map(id => [id, byId(id)]));
         const state = { config: null, base: '', account: null, file: null, fileUrl: null, fileVersion: 0, running: false, controller: null, chunks: [], complete: false, resultTarget: 'zh-CN', timer: null, status: null, service: 'checking', auth: 'restoring', job: null, signingIn: false, restoring: true, signingOut: false, logoutFailed: false, authVersion: 0, authController: null, googlePromise: null, googleInitialised: false };
+        let reader = null;
+        const sessionEvents = window.BroadcastChannel ? new window.BroadcastChannel('owner-workspace') : null;
         const language = () => document.documentElement.lang.startsWith('zh') ? 1 : 0;
         const inlineLimit = () => state.config?.maxPdfBytes || 2 * 1048576;
         const uploadLimit = () => state.config?.maxUploadBytes || inlineLimit();
@@ -108,6 +149,8 @@
             state.status = { key, params, tone };
             ui['status-message'].textContent = t(key, params);
             ui['status-message'].dataset.state = tone;
+            ui['reader-status'].textContent = key === 'complete' ? '' : t(key, params);
+            ui['reader-status'].dataset.state = tone;
         };
 
         function controls() {
@@ -123,6 +166,9 @@
             ui['cancel-translation'].hidden = !state.running;
             ui['range-controls'].hidden = ui['page-mode'].value !== 'range';
             for (const id of ['copy-result', 'download-result', 'print-result']) ui[id].disabled = !state.chunks.length;
+            ui['reader-stop'].hidden = !state.running;
+            ui['resume-reading'].hidden = !state.chunks.length;
+            if (reader) readerControls();
             ui['account-name'].textContent = state.account ? `${state.account.name || ''}${state.account.name ? ' · ' : ''}${state.account.email}` : '';
             ui['auth-note'].textContent = t(state.auth);
             ui['service-status'].textContent = t(state.service);
@@ -151,10 +197,8 @@
             state.job = null;
             ui['pdf-file'].value = '';
             ui['privacy-consent'].checked = false;
-            ui['pdf-preview'].removeAttribute('src');
+            clearReader();
             ui['open-original'].removeAttribute('href');
-            ui['source-preview'].hidden = true;
-            ui['result-section'].hidden = true;
             ui['translation-progress'].hidden = true;
             ui['translation-output'].replaceChildren();
             ui['result-summary'].textContent = '';
@@ -165,6 +209,8 @@
             state.authController?.abort();
             state.authController = null;
             state.controller?.abort();
+            state.controller = null;
+            state.running = false;
             state.account = null;
             state.signingIn = false;
             state.restoring = false;
@@ -188,6 +234,7 @@
             try {
                 if (state.base) await api('session', { method: 'POST', body: JSON.stringify({ action: 'signout' }), signal: controller.signal });
                 if (version !== state.authVersion) return;
+                sessionEvents?.postMessage('signout');
                 state.auth = expired ? 'expired' : 'signedOut';
                 status(expired ? 'expired' : 'signedOut');
             } catch {
@@ -350,9 +397,7 @@
                 if (fileVersion !== state.fileVersion || !state.account) return;
                 state.file = file;
                 state.fileUrl = URL.createObjectURL(makePreviewBlob(file));
-                ui['pdf-preview'].src = state.fileUrl;
                 ui['open-original'].href = state.fileUrl;
-                ui['source-preview'].hidden = false;
                 state.status = null;
                 ui['status-message'].textContent = '';
             } catch (error) { if (fileVersion === state.fileVersion && state.account) status(error.message, {}, 'error'); }
@@ -486,9 +531,251 @@
             ui['translation-output'].replaceChildren(fragment);
         }
 
+        const sourceScroll = ui['source-scroll'];
+        const translatedScroll = ui['translated-scroll'];
+        const modes = ['bilingual', 'translated', 'text'];
+
+        function clearReader() {
+            reader?.pageTask?.abort();
+            reader?.exportTask?.abort();
+            reader?.lifetime.abort();
+            reader = null;
+            sourceScroll.replaceChildren();
+            translatedScroll.replaceChildren();
+            for (const id of ['result-title', 'reader-status', 'page-status', 'export-message', 'page-total']) ui[id].textContent = '';
+            ui['result-section'].hidden = true;
+            ui['resume-reading'].hidden = true;
+            ui['export-progress'].hidden = true;
+        }
+
+        function readerControls() {
+            const { pages, current, pageCount, mode, zoom, notice, exportTask, progress } = reader;
+            const text = mode === 'text';
+            for (const key of modes) {
+                ui['mode-' + key].setAttribute('aria-pressed', String(mode === key));
+                ui['mode-' + key].disabled = key !== 'text' && !pages.length;
+            }
+            ui['text-actions'].hidden = !text;
+            ui['text-view'].hidden = !text;
+            ui['page-controls'].hidden = !pages.length;
+            ui['page-pair'].hidden = text;
+            ui['zoom-controls'].hidden = text;
+            ui['source-page'].hidden = mode === 'translated';
+            ui['page-pair'].style.setProperty('--zoom', zoom);
+            ui['zoom-value'].textContent = zoom + '%';
+            ui['zoom-out'].disabled = zoom <= 50;
+            ui['zoom-in'].disabled = zoom >= 300;
+            const field = ui['reader-page'];
+            field.min = pages[0]?.page || 1;
+            field.max = pages.at(-1)?.page || 1;
+            if (document.activeElement !== field) field.value = current;
+            ui['page-total'].textContent = pageCount;
+            ui['previous-page'].disabled = current <= Number(field.min);
+            ui['next-page'].disabled = current >= Number(field.max);
+            ui['page-status'].textContent = notice && (!text || !pages.length || notice === 'noText') ? t(notice, { page: current }) : '';
+            ui['page-status'].dataset.state = notice === 'loadingPage' ? '' : 'warning';
+            for (const id of ['download-bilingual', 'download-translated']) {
+                ui[id].disabled = state.running || !pages.length || Boolean(exportTask);
+            }
+            ui['export-progress'].hidden = !exportTask;
+            if (progress) ui['export-message'].textContent = t('exporting', progress);
+        }
+
+        function showReader() {
+            if (!reader) return;
+            ui['result-section'].hidden = false;
+            readerControls();
+            ui['result-title'].focus({ preventScroll: true });
+        }
+
+        function appendBatch(result) {
+            const first = !reader;
+            if (first) {
+                reader = {
+                    pages: [], pageCount: result.pageCount, current: state.chunks[0].startPage,
+                    mode: 'bilingual', zoom: 100, lifetime: new AbortController()
+                };
+                ui['translation-output'].lang = state.resultTarget;
+            }
+            if (!result.pages || reader.notice === 'textOnly') {
+                reader.pages = [];
+                reader.pageTask?.abort();
+                reader.notice = 'textOnly';
+                reader.mode = 'text';
+            } else {
+                reader.pages.push(...result.pages);
+            }
+            if (!reader.pages.length) renderMarkdown(combineChunks(state.chunks, state.resultTarget));
+            renderSummary();
+            controls();
+            if (first) {
+                showReader();
+                if (reader.pages.length) void showPage(reader.current);
+            }
+        }
+
+        function renderer() {
+            const view = reader;
+            if (!view.document) {
+                const file = state.file;
+                view.document = import('./pdf-reader.mjs').then(async module => {
+                    const pdf = await module.openDocument(file, view.lifetime.signal);
+                    if (pdf.numPages !== view.pageCount) throw new Error('INVALID_PDF');
+                    return { module, pdf };
+                });
+            }
+            return view.document;
+        }
+
+        function showTextPage() {
+            if (!reader.pages.length) return;
+            const page = reader.pages.find(item => item.page === reader.current);
+            const fragment = document.createDocumentFragment();
+            for (const block of page.blocks) {
+                const el = document.createElement(block.kind === 'title' ? 'h3' : block.kind === 'heading' ? 'h4' : 'p');
+                el.textContent = block.text;
+                fragment.append(el);
+            }
+            ui['translation-output'].replaceChildren(fragment);
+            ui['text-view'].scrollTop = 0;
+        }
+
+        async function showPage(number) {
+            if (!reader) return;
+            const page = reader.pages.find(item => item.page === number);
+            ui['reader-page'].value = page ? number : reader.current;
+            if (!page || (number === reader.current && translatedScroll.firstElementChild)) return;
+            reader.pageTask?.abort();
+            reader.pageTask = new AbortController();
+            const { signal } = reader.pageTask;
+            reader.current = number;
+            reader.position = null;
+            reader.notice = 'loadingPage';
+            if (reader.mode === 'text') showTextPage();
+            sourceScroll.replaceChildren();
+            translatedScroll.replaceChildren();
+            readerControls();
+            try {
+                const { module, pdf } = await renderer();
+                signal.throwIfAborted();
+                const spread = await module.renderPage(pdf, page, state.resultTarget, signal);
+                signal.throwIfAborted();
+                sourceScroll.replaceChildren(module.paper(spread.source, spread.lines, ''));
+                translatedScroll.replaceChildren(module.paper(spread.translated, spread.translation, state.resultTarget));
+                for (const panel of [sourceScroll, translatedScroll]) panel.scrollTo(0, 0);
+                reader.notice = !page.blocks.length ? 'noText' : spread.warnings ? 'densePage' : '';
+            } catch {
+                if (signal.aborted) return;
+                reader.notice = 'pageFailed';
+            }
+            readerControls();
+        }
+
+        function setZoom(value) {
+            if (!reader) return;
+            const ratio = value / reader.zoom;
+            const { scrollTop, scrollLeft, clientWidth, clientHeight } = translatedScroll;
+            reader.zoom = value;
+            readerControls();
+            const x = (scrollLeft + clientWidth / 2) * ratio - clientWidth / 2;
+            const y = (scrollTop + clientHeight / 2) * ratio - clientHeight / 2;
+            translatedScroll.scrollTo(x, y);
+            if (reader.mode === 'bilingual') sourceScroll.scrollTo(x, y);
+        }
+
+        function saveFile(blob, name) {
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            anchor.href = url;
+            anchor.download = name;
+            anchor.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+
+        async function exportPdf(bilingual) {
+            if (!reader?.pages.length || state.running || reader.exportTask || !state.account) return;
+            reader.exportTask = new AbortController();
+            const { signal } = reader.exportTask;
+            const progress = (current, total) => {
+                reader.progress = { current, total };
+                readerControls();
+            };
+            progress(1, reader.pages.length);
+            try {
+                const { module, pdf } = await renderer();
+                signal.throwIfAborted();
+                const blob = await module.buildPdf(pdf, reader.pages, state.resultTarget, bilingual, signal, progress);
+                signal.throwIfAborted();
+                saveFile(blob, pdfName(state.file.name, state.resultTarget, state.complete, bilingual));
+            } catch {
+                if (!signal.aborted) status('exportFailed', {}, 'error');
+            } finally {
+                if (reader?.exportTask?.signal === signal) {
+                    reader.exportTask = null;
+                    reader.progress = null;
+                    readerControls();
+                }
+            }
+        }
+
+        for (const mode of modes) ui['mode-' + mode].addEventListener('click', () => {
+            if (!reader || reader.mode === mode) return;
+            // Keep the same section in sight when the translation changes width.
+            const sheet = translatedScroll.firstElementChild;
+            if (sheet?.clientHeight) {
+                reader.position = {
+                    x: translatedScroll.scrollLeft / sheet.clientWidth,
+                    y: translatedScroll.scrollTop / sheet.clientHeight
+                };
+            }
+            reader.mode = mode;
+            if (mode === 'text') showTextPage();
+            readerControls();
+            if (sheet && reader.position && mode !== 'text') {
+                translatedScroll.scrollTo(reader.position.x * sheet.clientWidth, reader.position.y * sheet.clientHeight);
+            }
+            if (mode === 'bilingual') sourceScroll.scrollTo(translatedScroll.scrollLeft, translatedScroll.scrollTop);
+        });
+        for (const [from, to] of [[sourceScroll, translatedScroll], [translatedScroll, sourceScroll]]) {
+            from.addEventListener('scroll', () => {
+                if (reader?.mode !== 'bilingual' || ui['result-section'].hidden) return;
+                if (Math.abs(to.scrollTop - from.scrollTop) > 1) to.scrollTop = from.scrollTop;
+                if (Math.abs(to.scrollLeft - from.scrollLeft) > 1) to.scrollLeft = from.scrollLeft;
+            }, { passive: true });
+        }
+        ui['previous-page'].addEventListener('click', () => showPage(reader.current - 1));
+        ui['next-page'].addEventListener('click', () => showPage(reader.current + 1));
+        ui['reader-page'].addEventListener('change', event => showPage(Number(event.target.value)));
+        ui['reader-page'].addEventListener('keydown', event => {
+            if (event.key === 'Enter') event.target.blur();
+        });
+        ui['result-section'].addEventListener('keydown', event => {
+            if (event.target === ui['reader-page'] || !reader.pages.length || event.altKey || event.ctrlKey || event.metaKey) return;
+            if (event.key === 'PageDown' || event.key === 'PageUp') {
+                event.preventDefault();
+                void showPage(reader.current + (event.key === 'PageDown' ? 1 : -1));
+            }
+        });
+        ui['zoom-out'].addEventListener('click', () => setZoom(reader.zoom - 25));
+        ui['zoom-in'].addEventListener('click', () => setZoom(reader.zoom + 25));
+        ui['zoom-fit'].addEventListener('click', () => setZoom(100));
+        ui['download-bilingual'].addEventListener('click', () => exportPdf(true));
+        ui['download-translated'].addEventListener('click', () => exportPdf(false));
+        ui['cancel-export'].addEventListener('click', () => reader?.exportTask?.abort());
+        ui['reader-stop'].addEventListener('click', () => state.controller?.abort());
+        ui['reader-back'].addEventListener('click', () => {
+            ui['result-section'].hidden = true;
+            ui['resume-reading'].focus();
+        });
+        ui['resume-reading'].addEventListener('click', showReader);
+
         function renderSummary() {
             if (!state.chunks.length || !state.file) return;
-            ui['result-summary'].textContent = t('resultSummary', { name: state.file.name, start: state.chunks[0].startPage, end: state.chunks.at(-1).endPage, state: t(state.complete ? 'completeLabel' : 'partialLabel') });
+            ui['result-title'].textContent = state.file.name;
+            ui['result-summary'].textContent = t('resultSummary', {
+                start: state.chunks[0].startPage, end: state.chunks.at(-1).endPage,
+                state: t(state.complete ? 'completeLabel' : state.running ? 'inProgress' : 'partialLabel')
+            });
         }
 
         function renderProgress() {
@@ -496,7 +783,7 @@
             if (!job?.total) return;
             const done = Math.max(0, job.lastCompleted - job.start + 1);
             ui['progress-bar'].value = Math.min(100, Math.round(done / job.total * 100));
-            ui['progress-label'].textContent = t('progress', { start: job.start, end: Math.max(job.start - 1, job.lastCompleted), total: job.total });
+            ui['progress-label'].textContent = t('progress', { done, total: job.total });
         }
 
         async function translate(event) {
@@ -523,7 +810,7 @@
                 state.job = job;
                 ui['translation-output'].replaceChildren();
                 ui['result-summary'].textContent = '';
-                ui['result-section'].hidden = false;
+                clearReader();
                 ui['translation-progress'].hidden = false;
                 ui['progress-bar'].value = 0;
                 ui['progress-label'].textContent = '';
@@ -538,14 +825,17 @@
                     signal.throwIfAborted();
                     const endPage = Math.min(next + selection.batchSize - 1, finalPage);
                     status('translating', { start: next, end: endPage });
-                    const result = await api('translate', { method: 'POST', signal, body: JSON.stringify({ ...documentInput, targetLanguage: target, startPage: next, endPage }) });
+                    const result = await api('translate', {
+                        method: 'POST', signal,
+                        body: JSON.stringify({ ...documentInput, targetLanguage: target, startPage: next, endPage, layout: true })
+                    });
                     if (version !== state.authVersion) return;
-                    if (!Number.isInteger(result.pageCount) || !Number.isInteger(result.endPage) || result.endPage < next || result.endPage > endPage || typeof result.text !== 'string' || !result.text.trim()) throw new Error('SERVER_ERROR');
+                    const chunk = checkBatch(result, next, endPage, reader?.pageCount);
                     finalPage = Math.min(selection.end, result.pageCount);
                     state.job.total = finalPage - selection.start + 1;
-                    state.chunks.push({ startPage: next, endPage: result.endPage, text: result.text, complete: result.complete === true && result.finishReason === 'STOP' });
-                    renderMarkdown(combineChunks(state.chunks, target));
-                    if (!state.chunks.at(-1).complete) { status('partial', {}, 'warning'); break; }
+                    state.chunks.push(chunk);
+                    appendBatch(result);
+                    if (!chunk.complete) { status('partial', {}, 'warning'); break; }
                     state.job.lastCompleted = result.endPage;
                     renderProgress();
                     next = result.endPage + 1;
@@ -573,6 +863,16 @@
         ui['page-mode'].addEventListener('change', controls);
         ui['cancel-translation'].addEventListener('click', () => state.controller?.abort());
         ui['sign-out'].addEventListener('click', () => signOut());
+        sessionEvents?.addEventListener('message', event => {
+            if (event.data !== 'signout' || state.signingOut || !state.account) return;
+            clearSession();
+            state.auth = 'signedOut';
+            state.service = 'ready';
+            status('signedOut');
+            controls();
+            showFile();
+            void offerGoogleSignIn();
+        });
         ui['drop-zone'].addEventListener('keydown', event => { if (event.target === ui['drop-zone'] && ['Enter', ' '].includes(event.key) && !ui['translator-fields'].disabled && !state.running) { event.preventDefault(); ui['pdf-file'].click(); } });
         for (const type of ['dragover', 'dragleave', 'drop']) ui['drop-zone'].addEventListener(type, event => {
             event.preventDefault();
@@ -588,11 +888,15 @@
         });
         ui['download-result'].addEventListener('click', () => {
             const blob = new Blob([combineChunks(state.chunks, state.resultTarget)], { type: 'text/markdown;charset=utf-8' });
-            const url = URL.createObjectURL(blob);
-            const anchor = document.createElement('a'); anchor.href = url; anchor.download = downloadName(state.file.name, state.resultTarget, state.complete); anchor.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            saveFile(blob, downloadName(state.file.name, state.resultTarget, state.complete));
         });
         ui['print-result'].addEventListener('click', () => { status('printHelp'); window.print(); });
+        window.addEventListener('beforeprint', () => {
+            if (reader && !ui['result-section'].hidden) renderMarkdown(combineChunks(state.chunks, state.resultTarget));
+        });
+        window.addEventListener('afterprint', () => {
+            if (reader?.mode === 'text') showTextPage();
+        });
         window.addEventListener('pagehide', () => {
             if (state.signingOut) { state.logoutFailed = true; state.auth = 'signOutFailed'; }
             clearSession();

@@ -31,18 +31,47 @@ test('preview always uses a PDF MIME type, independently of the original file ty
     assert.equal(await preview.text(), await source.text());
 });
 
-test('embedded PDF preview has no script or same-origin sandbox capabilities', () => {
+test('reader shows the source first and does not execute an embedded PDF', () => {
     const html = require('node:fs').readFileSync(require('node:path').join(__dirname, '../account/index.html'), 'utf8');
-    const preview = html.match(/<iframe\b[^>]*id="pdf-preview"[^>]*>/)?.[0];
-    assert.ok(preview);
-    assert.match(preview, /sandbox=""/);
-    assert.doesNotMatch(preview, /allow-scripts|allow-same-origin/);
+    assert.doesNotMatch(html, /<(?:iframe|embed|object)\b/i);
+    assert.match(html, /id="private-workspace" hidden[\s\S]*id="source-scroll"[\s\S]*id="translated-scroll"/);
+    assert.match(html, /id="open-original" target="_blank" rel="noopener noreferrer"/);
 });
 
 test('partial results use a distinct, safe filename', () => {
     assert.equal(client.downloadName('my/paper.pdf', 'zh-CN', false), 'my_paper.zh-CN.partial.md');
     assert.equal(client.downloadName('paper.pdf', 'en', true), 'paper.en.md');
     assert.equal(client.downloadName('bad\nname.pdf', 'en', true), 'bad_name.en.md');
+    assert.equal(client.pdfName('my/paper.pdf', 'zh-CN', false, true), 'my_paper.zh-CN.partial.bilingual.pdf');
+    assert.equal(client.pdfName('report.PDF', 'ja', true, false), 'report.ja.translated.pdf');
+});
+
+test('page layout requires matching indices and respects truncated and clamped ranges', () => {
+    const result = {
+        pageCount: 4, startPage: 3, endPage: 4, text: 'Example', complete: true, finishReason: 'STOP',
+        pages: [{ page: 3, blocks: [] }, { page: 4, blocks: [] }]
+    };
+    assert.equal(client.checkBatch(result, 3, 7).complete, true);
+    assert.equal(client.checkBatch({ ...result, finishReason: 'MAX_TOKENS' }, 3, 7).complete, false);
+    assert.equal(client.checkBatch({ ...result, endPage: 3, pages: result.pages.slice(0, 1) }, 3, 4).complete, false);
+    assert.throws(() => client.checkBatch({ ...result, pages: result.pages.toReversed() }, 3, 4));
+    assert.throws(() => client.checkBatch(result, 3, 4, 5));
+    assert.throws(() => client.checkBatch(result, 2, 4));
+});
+
+test('PDF text runs combine on a baseline while preserving column boundaries and coordinates', async () => {
+    const { textLines } = await import('../assets/pdf-reader.mjs');
+    const run = (x, str) => ({ str, transform: [10, 0, 0, 10, x, 700], width: 30, height: 10, fontName: 'f' });
+    const content = {
+        items: [run(20, 'First'), run(53, 'line'), run(185, 'Right')],
+        styles: { f: { ascent: 0.8, fontFamily: 'Bold' } }
+    };
+    const view = { width: 250, height: 800, transform: [1, 0, 0, -1, 0, 800], convertToViewportPoint: (x, y) => [x, 800 - y] };
+    const lines = textLines(content, view);
+    assert.deepEqual(lines.map(line => line.text), ['First line', 'Right']);
+    assert.equal(lines[0].box[1], 80);
+    assert.equal(lines[0].box[0], 115);
+    assert.equal(lines[1].bold, true);
 });
 
 test('completed and partial chunks keep their page references and raw text', () => {

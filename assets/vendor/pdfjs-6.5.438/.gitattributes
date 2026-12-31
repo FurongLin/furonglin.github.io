@@ -1,0 +1,8 @@
+# Preserve upstream bytes on checkouts with core.autocrlf.
+* -text
+*.bcmap binary
+*.icc binary
+*.wasm binary
+*.pfb binary
+*.ttf binary
+LICENSE* whitespace=-trailing-space
