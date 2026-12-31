@@ -131,7 +131,7 @@ if (!uploaded.ok) throw new Error('PDF upload failed');
 
 目标语言支持 `zh-CN`、`en`、`ja`、`ko`、`fr`、`de`、`es`。页码从 1 开始，包含起止页；终止页超过文档总页数时自动缩小，起始页越界则返回 400。每批最多 5 页，文档最多 100 页且不得加密。inline 路径由后端解析 PDF 校验；大文件路径使用上传时的签名范围及 Google 文件元数据，未就绪返回 409 `UPLOAD_NOT_READY`。原始 JSON 总大小仍最多 3 MiB，不支持压缩请求体。每批通过 inline PDF 或 `fileData` 配合 `documentMetadata` 指定页范围及 `PAGE_IMAGE` / `PAGE_TEXT` 内容层。
 
-成功响应：
+两种请求均可增加布尔字段 `"layout": true` 启用逐页对照。省略或传 `false` 时沿用 Markdown 响应，示例如下。
 
 ```json
 {
@@ -145,7 +145,41 @@ if (!uploaded.ok) throw new Error('PDF upload failed');
 }
 ```
 
-`complete` 只在 Gemini 返回 `STOP` 且有可见文本时为 `true`。`MAX_TOKENS` 会保留已生成文本并返回 `complete: false`，前端应标记为未完成并缩小页数重试。安全拦截、空结果、速率限制和超时分别返回明确错误。模型的 thought 部分被排除。按批次串行请求，网站会话到期后重新登录；上传凭证到期后重新上传。
+逐页对照使用 Gemini [结构化输出](https://aistudio.google.com/docs/structured-output)。例如选择第 3 页并启用 `layout` 时，响应额外包含 `pages`，`text` 由译文块按阅读顺序生成，供复制或下载 Markdown 使用。
+
+```json
+{
+    "text": "## 研究方法",
+    "pages": [
+        {
+            "page": 3,
+            "blocks": [
+                { "box": [70, 90, 110, 430], "kind": "heading", "anchor": "Research methods", "text": "研究方法" }
+            ]
+        }
+    ],
+    "complete": true,
+    "finishReason": "STOP",
+    "startPage": 3,
+    "endPage": 3,
+    "pageCount": 20,
+    "model": "gemini-3.5-flash-lite"
+}
+```
+
+- `page` 为 PDF 绝对页序，从 1 开始。`box` 依次为上、左、下、右边界，以旋转后可见页面左上角为原点，纵横分别按整页高度与宽度归一化到 0–1000。`anchor` 是供浏览器校准位置的原文开头，`text` 是该块的纯文本译文。
+- `kind` 为 `title`、`heading`、`body`、`caption`、`table`、`list` 或 `footer`。模型按段落、栏和表格单元格分块，图片和独立公式等由浏览器从原 PDF 保留。无可译文字时 `blocks` 可为空，整批无文字时 Markdown 使用分隔线 `---`。坐标是模型估计值，扫描件、多栏、图表和密集排版可能有错位或遗漏。
+- 后端校验页序、范围、坐标、类别及文本。只有 Gemini 返回 `STOP` 且整批结构有效时，逐页结果才会标记 `complete: true`。缺页、乱序、非法块或 `MAX_TOKENS` 时仅保留从起始页连续返回的有效整页，`endPage` 为最后保留页，`complete` 为 `false`。没有可用整页时返回 `GEMINI_INCOMPLETE_RESPONSE`。Markdown 兼容模式在截断时保留部分文本。前端应明确显示未完成，必要时缩小页数重试。
+
+安全拦截、空结果、速率限制和超时分别返回明确错误。模型的 thought 部分被排除。按批次串行请求，网站会话到期后重新登录；上传凭证到期后重新上传。
+
+## 浏览器阅读和下载
+
+工作区默认请求逐页版式。第一批译文返回后即可翻页，页码对应原 PDF，跳转范围限于已返回的页。桌面端左原文、右译文，窄屏上下对照。两侧联动滚动和缩放，可切换为仅译文或当前页文本。复制、打印和 Markdown 下载覆盖全部已返回的译文。旧版后端只提供 Markdown 时，工作区会提示并切换到文本视图。
+
+浏览器按需加载本站的 PDF.js，用源文件的文字坐标和段落开头校准译文位置。在原页图像上覆盖对应文字并重新排版，扫描页主要依赖模型给出的坐标。浏览器使用 pdf-lib 在本机逐页生成 PDF，下载不会再次上传文件或调用 Gemini。双语文件每页左右并排，译文文件保留原页尺寸。可见页面以图像保存，并为能提取的原文和排版后的译文添加可检索文字层，字符选区可能有少量偏差。原文件中的链接、表单和矢量对象不会保留为可交互或可编辑的对象。中断后只导出已有页面，文件名带 `.partial`。
+
+部署时先更新 Vercel 接口，再发布 GitHub Pages，包含 `assets/pdf-*.mjs`、`assets/vendor/pdfjs-6.5.438/` 及原有 pdf-lib 资源。检查模块和 Worker 可按相对地址加载。排版与检索测试在仓库根目录执行 `node --test tests/pdf-layout.test.cjs tests/pdf-search.test.cjs`。
 
 ## 数据与限制
 

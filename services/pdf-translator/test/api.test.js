@@ -105,6 +105,32 @@ test('translation re-verifies each request, clamps the range and preserves parti
     assert.equal(input.endPage, 3);
 });
 
+test('inline layout results report only pages returned and reject nonboolean layout flags', async () => {
+    const body = await translationBody(4, { startPage: 3, layout: true });
+    const pages = [{ page: 3, blocks: [{ kind: 'body', box: [50, 50, 100, 500], anchor: 'Text', text: '正文' }] }];
+    const handler = createTranslateHandler({
+        env: TEST_ENV,
+        authenticateRequest: testAuthenticator(),
+        translate: async document => {
+            assert.equal(document.layout, true);
+            assert.equal(document.startPage, 3);
+            assert.equal(document.endPage, 4);
+            return { pages, text: '正文', complete: false, finishReason: 'MAX_TOKENS' };
+        }
+    });
+    const res = new TestResponse();
+    await handler(request({ body }), res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), {
+        pages, text: '正文', complete: false, finishReason: 'MAX_TOKENS',
+        startPage: 3, endPage: 3, pageCount: 4, model: 'gemini-3.5-flash-lite'
+    });
+    const invalid = new TestResponse();
+    await handler(request({ body: { ...body, layout: 'true' } }), invalid);
+    assert.equal(invalid.statusCode, 400);
+    assert.equal(invalid.json().error.code, 'INVALID_LAYOUT');
+});
+
 test('translation denies other accounts and unsigned requests before reading PDFs or calling Gemini', async () => {
     let geminiCalls = 0;
     for (const options of [

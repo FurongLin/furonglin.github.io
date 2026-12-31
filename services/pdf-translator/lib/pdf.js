@@ -15,22 +15,27 @@ export const TARGET_LANGUAGES = Object.freeze({
     es: 'Spanish'
 });
 
-function readSelection({ targetLanguage, startPage, endPage }) {
+function readSelection({ targetLanguage, startPage, endPage, layout = false }) {
     if (!Object.hasOwn(TARGET_LANGUAGES, targetLanguage)) {
         throw new ApiError(400, 'INVALID_LANGUAGE', 'Choose a supported target language.');
     }
     if (!Number.isSafeInteger(startPage) || !Number.isSafeInteger(endPage) || startPage < 1 || endPage < startPage) {
         throw new ApiError(400, 'INVALID_PAGE_RANGE', 'Use a valid inclusive page range starting at page 1.');
     }
-    return { targetLanguage, startPage, endPage };
+    if (typeof layout !== 'boolean') {
+        throw new ApiError(400, 'INVALID_LAYOUT', 'Use a boolean for the layout option.');
+    }
+    const selection = { targetLanguage, startPage, endPage };
+    if (layout) selection.layout = true;
+    return selection;
 }
 
-function clampSelection({ targetLanguage, startPage, endPage }, pageCount) {
-    const clampedEndPage = Math.min(endPage, pageCount);
-    if (startPage > pageCount || clampedEndPage - startPage + 1 > MAX_PAGES_PER_BATCH) {
+function clampSelection(selection, pageCount) {
+    const endPage = Math.min(selection.endPage, pageCount);
+    if (selection.startPage > pageCount || endPage - selection.startPage + 1 > MAX_PAGES_PER_BATCH) {
         throw new ApiError(400, 'INVALID_PAGE_RANGE', 'Translate at most 5 existing PDF pages per request.');
     }
-    return { targetLanguage, startPage, endPage: clampedEndPage, pageCount };
+    return { ...selection, endPage, pageCount };
 }
 
 export function validateUploadedSelection(body, pageCount) {

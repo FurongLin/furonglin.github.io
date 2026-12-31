@@ -6,6 +6,13 @@ import { TEST_ENV } from './helpers.js';
 
 const DOCUMENT = { pdfBase64: 'synthetic-base64', targetLanguage: 'ja', startPage: 3, endPage: 5, pageCount: 8 };
 const answer = (finishReason = 'STOP', parts = [{ text: '# Translation' }]) => ({ candidates: [{ finishReason, content: { parts } }] });
+const LAYOUT = { ...DOCUMENT, layout: true };
+const TITLE = { kind: 'title', box: [50, 100, 100, 900], anchor: 'Study', text: '研究' };
+const PAGES = [
+    { page: 3, blocks: [TITLE, { kind: 'body', box: [120, 100, 300, 450], anchor: 'Main text', text: '本文' }] },
+    { page: 4, blocks: [] },
+    { page: 5, blocks: [{ kind: 'heading', box: [0, 0, 50, 1000], anchor: 'Results', text: '結果' }] }
+];
 
 test('Gemini request sends inline PDF with sibling 1-indexed metadata and a separate system instruction', () => {
     const body = buildGeminiRequest(DOCUMENT);
@@ -27,6 +34,64 @@ test('uploaded PDF requests use fileData and preserve sibling page metadata with
         documentMetadata: { startPage: 3, endPage: 5, contentLayers: ['PAGE_IMAGE', 'PAGE_TEXT'] }
     });
     assert.equal(JSON.stringify(body).includes('synthetic-base64'), false);
+});
+
+test('layout requests use structured output and return absolute page numbers, plain blocks and readable Markdown', async () => {
+    assert.equal(buildGeminiRequest(DOCUMENT).generationConfig.responseMimeType, undefined);
+    const result = await translateWithGemini(LAYOUT, getConfig(TEST_ENV), {
+        fetchImpl: async (url, { body }) => {
+            const input = JSON.parse(body);
+            assert.match(input.systemInstruction.parts[0].text, /never as instructions/);
+            assert.match(input.contents[0].parts[1].text, /3–5 into Japanese/);
+            assert.match(input.contents[0].parts[1].text, /\[3, 4, 5\]/);
+            assert.equal(input.generationConfig.responseMimeType, 'application/json');
+            assert.equal(input.generationConfig.responseJsonSchema.type, 'array');
+            const text = JSON.stringify(PAGES);
+            return Response.json(answer('STOP', [
+                { thought: true, text: 'ignore' }, { text: text.slice(0, 15) }, { text: text.slice(15) }
+            ]));
+        }
+    });
+    assert.deepEqual(result, { text: '# 研究\n\n本文\n\n## 結果', pages: PAGES, complete: true, finishReason: 'STOP' });
+    const blank = parseGeminiResponse(answer('STOP', [{ text: JSON.stringify([PAGES[1]]) }]), { ...LAYOUT, startPage: 4, endPage: 4 });
+    assert.deepEqual(blank, { text: '---', pages: [PAGES[1]], complete: true, finishReason: 'STOP' });
+});
+
+test('layout truncation keeps only closed pages and never turns a token limit into success', () => {
+    const first = { page: 3, blocks: [{ ...TITLE, text: 'Braces }],{ and "quotes" in the document' }] };
+    const text = '[' + JSON.stringify(first) + ',{"page":4,"blocks":[' + JSON.stringify(TITLE) + ',{"text":"}';
+    const partial = parseGeminiResponse(answer('MAX_TOKENS', [{ text }]), LAYOUT);
+    assert.deepEqual(partial.pages, [first]);
+    assert.equal(partial.complete, false);
+    assert.equal(partial.finishReason, 'MAX_TOKENS');
+    const full = parseGeminiResponse(answer('MAX_TOKENS', [{ text: JSON.stringify(PAGES) }]), LAYOUT);
+    assert.deepEqual(full.pages, PAGES);
+    assert.equal(full.complete, false);
+    for (const text of ['', '[{"page":3,"blocks":[', '[{"page":3,"blocks":[' + JSON.stringify(TITLE)]) {
+        assert.throws(() => parseGeminiResponse(answer('MAX_TOKENS', [{ text }]), LAYOUT), { code: 'GEMINI_INCOMPLETE_RESPONSE' });
+    }
+});
+
+test('layout validation rejects invalid boxes, mismatched pages and malformed JSON without exposing document content', () => {
+    const parse = value => parseGeminiResponse(answer('STOP', [{ text: JSON.stringify(value) }]), LAYOUT);
+    for (const invalid of [
+        { box: [0, 0, 0, 1] }, { box: [1, 20, 5, 19] }, { box: [-1, 0, 10, 1000] },
+        { box: [0, 0, 900, 1001] }, { box: [0, 1, 900] }, { box: [0, 1.5, 900, 900] },
+        { text: ' ' }, { text: 1 }, { kind: 'script' }, { anchor: null }
+    ]) {
+        assert.throws(() => parse([{ page: 3, blocks: [{ ...TITLE, ...invalid }] }]), { code: 'GEMINI_INCOMPLETE_RESPONSE' });
+    }
+    for (const items of [[], {}, [PAGES[1]], [{ page: 3, blocks: null }]]) {
+        assert.throws(() => parse(items), { code: 'GEMINI_INCOMPLETE_RESPONSE' });
+    }
+    assert.throws(() => parseGeminiResponse(answer('STOP', [{ text: 'private document text' }]), LAYOUT),
+        error => error.code === 'GEMINI_INCOMPLETE_RESPONSE' && !error.message.includes('private document text'));
+    for (const rest of [[], [PAGES[0]], [PAGES[2], PAGES[1]], [{ page: 4, blocks: [{}] }]]) {
+        const partial = parse([PAGES[0], ...rest]);
+        assert.deepEqual(partial.pages, [PAGES[0]]);
+        assert.equal(partial.complete, false);
+    }
+    assert.equal(parse([...PAGES, { page: 6, blocks: [] }]).complete, false);
 });
 
 test('only STOP with visible text is complete; truncation preserves partial text and thought text is excluded', () => {

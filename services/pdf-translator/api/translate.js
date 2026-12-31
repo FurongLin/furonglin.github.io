@@ -50,7 +50,7 @@ export function createTranslateHandler({
             sendJson(res, 200, {
                 ...result,
                 startPage: document.startPage,
-                endPage: document.endPage,
+                endPage: result.pages?.at(-1)?.page ?? document.endPage,
                 pageCount: document.pageCount,
                 model: config.model
             });

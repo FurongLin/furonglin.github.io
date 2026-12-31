@@ -250,6 +250,13 @@ test('uploaded translation resolves a signed 10 MiB file and keeps page-range an
         text: 'partial synthetic translation', complete: false, finishReason: 'MAX_TOKENS',
         startPage: 19, endPage: 20, pageCount: 20, model: config().model
     });
+    const layoutResponse = new TestResponse();
+    await handler(request({ body: { fileToken, targetLanguage: 'en', startPage: 20, endPage: 20, layout: true } }), layoutResponse);
+    assert.equal(layoutResponse.statusCode, 200);
+    assert.equal(lookups, 2);
+    assert.equal(document.layout, true);
+    assert.equal(document.fileUri, `${GOOGLE_API}/v1beta/${upload.name}`);
+    assert.equal(document.pdfBase64, undefined);
 });
 
 test('uploaded translation rejects unknown credentials, raw URLs and invalid page ranges before inference', async () => {
